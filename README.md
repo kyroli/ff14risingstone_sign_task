@@ -1,74 +1,53 @@
 # FF14 石之家签到脚本
 
-## 使用方法
-
-- Fork 本仓库或者通过手动在仓库中新建 `.github/workflows/daily.yml` 文件，内容如下：
-
-```yaml
-name: Daily Tasks
-
-on:
-  schedule:
-    # Runs at 10:30 am UTC+8 every day
-    - cron: "30 2 * * *"
-  workflow_dispatch:
-
-jobs:
-  run-tasks:
-    name: Run FF14 Risingstone Tasks
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: docker://ghcr.io/starhearthunt/ff14risingstone_sign_task:master
-        with:
-          cookie: ${{ secrets.COOKIE }}
-          user_agent: ${{ secrets.USER_AGENT }}
-```
-
-- 在 Settings > Secrets and variables > Actions，添加如下 Secret
-
-1. `COOKIE`
-
-值为 `Cookie` 头中以等号 `=` 分割的 `ff14risingstones` 键值对，其中右值为 urlencode 后的结果。
-
-例：
-
-```bash
-ff14risingstones=s%3A1111.2222222%2F33333
-```
-
-2. `USER_AGENT`
+使用上游 [StarHeartHunt/ff14risingstone_sign_task](https://github.com/StarHeartHunt/ff14risingstone_sign_task) 预构建镜像，通过 Google Apps Script 每日定时触发 GitHub Actions 完成签到。
 
 > [!NOTE]
-> 由于石之家 API 新增的检测机制，需要设置与登录（获取 Cookie）时相同的 User-Agent 头，详情参考 [#17](https://github.com/StarHeartHunt/ff14risingstone_sign_task/issues/17)
+> **与上游仓库的差异说明：**
+>
+> 1. **改由 Google Apps Script 定时触发**：GitHub Actions 自带的 `schedule` 经常延迟数小时，高负载时还会直接漏跑且没有任何提醒。工作流仅保留 `workflow_dispatch`，通过 Google Apps Script 每天定时调用 GitHub API 启动，不再受定时调度队列影响。
+> 2. **多账号与重试**：[`.github/workflows/daily.yml`](.github/workflows/daily.yml) 支持最多 5 个账号循环签到；单账号失败后间隔 5 分钟重试，最多尝试 3 次，每次使用全新容器。
+> 3. **精简仓库**：移除上游源码与构建配置，运行时直接拉取上游镜像 `ghcr.io/starhearthunt/ff14risingstone_sign_task:master`。
 
-值为登录时向石之家 API 所发送的 `User-Agent` 头。
+## 使用方法
 
-例：
+### 1. 配置仓库与 Secrets
 
-```bash
-Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36
-```
+Fork 本仓库（需先在 **Actions** 页面启用工作流），或者在自己的仓库中手动新建 [`.github/workflows/daily.yml`](.github/workflows/daily.yml)。
 
-## 配置项
+在 **Settings → Secrets and variables → Actions** 中添加 Repository secrets：
 
-### 必填配置项
+- **`COOKIE`**（必填）：石之家 `Cookie` 请求头中的 `ff14risingstones` 键值对（右值为 URL 编码后的结果），例：`ff14risingstones=s%3A1111.2222222%2F33333`。
+- **`USER_AGENT`**（必填）：获取该 Cookie 时浏览器使用的完整 `User-Agent` 头（详见上游 [#17](https://github.com/StarHeartHunt/ff14risingstone_sign_task/issues/17)）。
+- **`COOKIE_2` ~ `COOKIE_5`**（可选）：附加账号的 `COOKIE`。
+- **`USER_AGENT_2` ~ `USER_AGENT_5`**（可选）：附加账号的 `USER_AGENT`，未设置时回退使用主账号值。
 
-- `cookie`：石之家 API cookie 中的 `ff14risingstones` 键值对
-- `user_agent`：请求 API 时使用的用户代理
+### 2. 创建 GitHub PAT
 
-### 可选配置项
+前往 [Fine-grained personal access tokens](https://github.com/settings/personal-access-tokens) 创建 Token（建议使用最小权限）：
 
-可选配置项可以从 action 文件的 with 段传入，和必填项一样。
+- **Repository access**：`Only select repositories`，仅勾选目标仓库。
+- **Permissions → Repositories**：仅将 `Actions` 设为 `Read and write`。
 
-- `base_url`：API 的入口域名。默认值：`https://apiff14risingstones.web.sdo.com`
-- `comment_content`：完成评论任务时的评论内容。默认值：`<p><span class="at-emo">[emo6]</span>&nbsp;</p>`
-- `like_post_id`：完成点赞任务时要点赞的根帖子 id。默认值：`8`
-- `comment_post_id`：完成评论任务时要评论的根帖子 id。默认值：`8`
-- `check_house_remain`：是否检查角色房屋拆除倒计时。默认值：`false`
-- `get_sign_reward`：是否使用脚本领取当月签到奖励。默认值：`true`
+### 3. 配置 Google Apps Script 定时触发
+
+1. 前往 [script.google.com](https://script.google.com) 新建项目，粘贴 [`google-apps-script/trigger.gs`](google-apps-script/trigger.gs)，按需修改顶部 `CONFIG` 并保存。
+2. 在 **项目设置** 中确认时区，添加脚本属性 `GITHUB_TOKEN`。
+3. 首次运行 `triggerDailyTasks` 完成授权（未验证应用提示选择 **高级 → 转至项目 → 允许**）。
+4. 在 **触发器** 中为 `triggerDailyTasks` 添加定时触发：`时间驱动` → `天定时器`。
+
+## 可选容器环境变量
+
+如需调整默认行为，可在 [`.github/workflows/daily.yml`](.github/workflows/daily.yml) 的 `docker run` 中通过 `-e` 追加：
+
+| 环境变量 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `INPUT_BASE_URL` | 石之家 API 入口域名 | `https://apiff14risingstones.web.sdo.com` |
+| `INPUT_CHECK_HOUSE_REMAIN` | 是否检查角色房屋拆除倒计时 | `false` |
+| `INPUT_GET_SIGN_REWARD` | 是否自动领取当月可领取的签到奖励 | `true` |
+
+> 更多说明与源码请参考上游仓库 [StarHeartHunt/ff14risingstone_sign_task](https://github.com/StarHeartHunt/ff14risingstone_sign_task)。
 
 ## 许可证
 
-本仓库使用 MIT 许可证
+本仓库使用 [MIT 许可证](LICENSE)。

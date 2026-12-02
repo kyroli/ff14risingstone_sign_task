@@ -1,19 +1,121 @@
 name: Daily Tasks
 
 on:
-  schedule:
-    # Runs at 10:30 am UTC+8 every day
-    - cron: "30 2 * * *"
+  # Triggered daily by Google Apps Script via GitHub REST API, or manually
   workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-tasks
+  cancel-in-progress: false
 
 jobs:
   run-tasks:
     name: Run FF14 Risingstone Tasks
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7
+      - name: Run FF14 Risingstone Tasks
+        shell: bash
+        env:
+          # 上游预构建 Docker 镜像地址
+          IMAGE: ghcr.io/starhearthunt/ff14risingstone_sign_task:master
+          # 单账号最大尝试次数（含首次）
+          MAX_ATTEMPTS: 3
+          # 失败后的重试等待时间（秒）
+          RETRY_WAIT: 300
+          # 单次容器执行的超时上限（秒）
+          RUN_TIMEOUT: 180
+          COOKIE_1: ${{ secrets.COOKIE }}
+          USER_AGENT_1: ${{ secrets.USER_AGENT }}
+          COOKIE_2: ${{ secrets.COOKIE_2 }}
+          USER_AGENT_2: ${{ secrets.USER_AGENT_2 }}
+          COOKIE_3: ${{ secrets.COOKIE_3 }}
+          USER_AGENT_3: ${{ secrets.USER_AGENT_3 }}
+          COOKIE_4: ${{ secrets.COOKIE_4 }}
+          USER_AGENT_4: ${{ secrets.USER_AGENT_4 }}
+          COOKIE_5: ${{ secrets.COOKIE_5 }}
+          USER_AGENT_5: ${{ secrets.USER_AGENT_5 }}
+        run: |
+          set -uo pipefail
 
-      - uses: docker://ghcr.io/starhearthunt/ff14risingstone_sign_task:master
-        with:
-          cookie: ${{ secrets.COOKIE }}
-          user_agent: ${{ secrets.USER_AGENT }}
+          if [[ -z "${COOKIE_1:-}${COOKIE_2:-}${COOKIE_3:-}${COOKIE_4:-}${COOKIE_5:-}" ]]; then
+            echo "::error::No COOKIE secrets configured."
+            exit 1
+          fi
+
+          echo "::group::Pull Docker image"
+          pull_status=1
+          for attempt in 1 2 3; do
+            pull_status=0
+            timeout "$RUN_TIMEOUT" docker pull "$IMAGE" || pull_status=$?
+            if [[ $pull_status -eq 0 ]]; then
+              break
+            fi
+            if ((attempt < 3)); then
+              echo "Pull failed (exit code: ${pull_status}), retrying in 15s..."
+              sleep 15
+            fi
+          done
+          echo "::endgroup::"
+
+          if [[ $pull_status -ne 0 ]]; then
+            echo "::error::Failed to pull ${IMAGE} after 3 attempts (last exit code: ${pull_status})."
+            exit "$pull_status"
+          fi
+
+          overall_exit=0
+
+          for idx in {1..5}; do
+            cookie_var="COOKIE_${idx}"
+            ua_var="USER_AGENT_${idx}"
+            cookie="${!cookie_var:-}"
+            ua="${!ua_var:-${USER_AGENT_1:-}}"
+
+            if [[ -z "$cookie" ]]; then
+              continue
+            fi
+
+            echo "::group::Account ${idx}"
+
+            if [[ -z "$ua" ]]; then
+              echo "::error::Account ${idx} is missing USER_AGENT (neither USER_AGENT_${idx} nor USER_AGENT is set)."
+              overall_exit=1
+              echo "::endgroup::"
+              continue
+            fi
+
+            account_status=1
+            for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+              container_name="risingstone_task_${idx}_${attempt}"
+              echo "Attempt ${attempt}/${MAX_ATTEMPTS}..."
+
+              status=0
+              timeout "$RUN_TIMEOUT" docker run --rm --name "$container_name" \
+                -e INPUT_COOKIE="$cookie" \
+                -e INPUT_USER_AGENT="$ua" \
+                "$IMAGE" || status=$?
+
+              if [[ $status -eq 0 ]]; then
+                echo "Account ${idx} succeeded on attempt ${attempt}."
+                account_status=0
+                break
+              fi
+
+              account_status=$status
+              docker rm -f "$container_name" >/dev/null 2>&1 || true
+              if ((attempt < MAX_ATTEMPTS)); then
+                echo "Failed (exit code: ${status}), retrying in ${RETRY_WAIT}s..."
+                sleep "$RETRY_WAIT"
+              fi
+            done
+
+            if [[ $account_status -ne 0 ]]; then
+              echo "::error::Account ${idx} failed after ${MAX_ATTEMPTS} attempts (last exit code: ${account_status})."
+              overall_exit=1
+            fi
+            echo "::endgroup::"
+          done
+
+          exit "$overall_exit"
